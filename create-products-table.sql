@@ -8,6 +8,10 @@ CREATE TABLE IF NOT EXISTS products (
     product_name VARCHAR(255) NOT NULL,
     manufacturing_date DATE NOT NULL,
     model_number VARCHAR(255) NOT NULL,
+    manufacturer VARCHAR(255),
+    tx_hash VARCHAR(255),
+    block_number INTEGER,
+    blockchain_verified BOOLEAN DEFAULT FALSE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );

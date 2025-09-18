@@ -1,7 +1,7 @@
 import express from 'express';
 import jwt from 'jsonwebtoken';
 import { query } from '../db.js';
-import { generatePIDs } from '../services/pidGenerator.js';
+import { generatePIDs } from '../utils/pidGenerator.js';
 import { buildMerkleTree } from '../services/merkle.js';
 import { createPDFManifest } from '../services/pdfManifest.js';
 

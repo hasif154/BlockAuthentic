@@ -1,39 +1,14 @@
 import React, { useState } from 'react';
-import { motion } from 'framer-motion';
-import { Package, Calendar, Hash, QrCode, ArrowLeft, Loader } from 'lucide-react';
-import { supabase } from '../lib/supabase';
+import QRCodeGenerator from './QRCodeGenerator';
+import { ethers } from 'ethers';
 
-// Generate unique PID
-function generatePID() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)))
-    .map(b => b.toString(16).padStart(2, '0'))
-    .join('').toUpperCase();
-}
-
-// Generate QR code as data URL
-function generateQRCode(text: string): string {
-  // Simple QR code placeholder - in production use a proper QR library
-  const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d')!;
-  canvas.width = 200;
-  canvas.height = 200;
-  
-  // Fill background
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, 200, 200);
-  
-  // Draw simple pattern
-  ctx.fillStyle = '#000000';
-  ctx.font = '12px monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText('QR CODE', 100, 50);
-  ctx.fillText(text.substring(0, 8), 100, 100);
-  ctx.fillText(text.substring(8, 16), 100, 120);
-  ctx.fillText(text.substring(16, 24), 100, 140);
-  ctx.fillText(text.substring(24, 32), 100, 160);
-  
-  return canvas.toDataURL();
-}
+const API_BASE = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3001';
+const CONTRACT_ADDRESS = "0xaE036c65C649172b43ef7156b009c6221B596B8b";
+const CONTRACT_ABI = [
+  "function registerProduct(string memory pid, string memory name, address manufacturer) public",
+  "function verifyProduct(string memory pid) public view returns (bool)",
+  "event ProductRegistered(string indexed pid, string name, address indexed manufacturer)"
+];
 
 interface ProductRegistrationProps {
   onBack: () => void;
@@ -50,6 +25,8 @@ export function ProductRegistration({ onBack }: ProductRegistrationProps) {
   const [products, setProducts] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
+  const [wallet, setWallet] = useState<string | null>(null);
+  const [isConnecting, setIsConnecting] = useState(false);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setFormData({
@@ -58,48 +35,123 @@ export function ProductRegistration({ onBack }: ProductRegistrationProps) {
     });
   };
 
+  // Connect MetaMask wallet
+  const connectWallet = async () => {
+    if (!window.ethereum) {
+      setError('MetaMask not found. Please install MetaMask.');
+      return;
+    }
+    
+    setIsConnecting(true);
+    try {
+      const provider = new ethers.BrowserProvider(window.ethereum);
+      await provider.send("eth_requestAccounts", []);
+      const signer = await provider.getSigner();
+      const address = await signer.getAddress();
+      setWallet(address);
+      setError('');
+    } catch (err: any) {
+      setError('Failed to connect wallet: ' + err.message);
+    } finally {
+      setIsConnecting(false);
+    }
+  };
+
   const generateQR = async () => {
+    if (!wallet) {
+      setError('Please connect your wallet first');
+      return;
+    }
+    
     if (formData.productName && formData.manufacturingDate && formData.modelNumber) {
       setIsLoading(true);
       setError('');
       
       try {
-        const generatedProducts = [];
         const quantity = parseInt(formData.quantity);
         
-        // Generate products for each unit
-        for (let i = 0; i < quantity; i++) {
-          const pid = generatePID();
-          const qrCode = generateQRCode(pid);
+        // Call real API to store in Supabase
+        const response = await fetch(`${API_BASE}/api/products`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            product_name: formData.productName,
+            model_number: formData.modelNumber,
+            manufacturing_date: formData.manufacturingDate,
+            quantity: quantity,
+            manufacturer: wallet
+          })
+        });
+        
+        if (!response.ok) {
+          throw new Error('Failed to generate products');
+        }
+        
+        const result = await response.json();
+        
+        // Process each generated product and register on blockchain
+        const generatedProducts = [];
+        const provider = new ethers.BrowserProvider(window.ethereum);
+        const signer = await provider.getSigner();
+        const contract = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
+        
+        for (let i = 0; i < result.products.length; i++) {
+          const productData = result.products[i];
+          const pid = productData.product_id;
           
-          // Save to Supabase
-          const { data, error: dbError } = await supabase
-            .from('products')
-            .insert([
-              {
-                product_id: pid,
-                product_name: formData.productName,
-                manufacturing_date: formData.manufacturingDate,
-                model_number: formData.modelNumber
-              }
-            ])
-            .select()
-            .single();
-
-          if (dbError) {
-            throw dbError;
+          // Register product on blockchain
+          console.log(`🔗 Registering product ${i + 1} on blockchain...`);
+          const tx = await contract.registerProduct(pid, formData.productName, wallet);
+          console.log(`⏳ Transaction sent: ${tx.hash}`);
+          
+          const receipt = await tx.wait();
+          console.log(`✅ Product ${i + 1} registered on blockchain: ${receipt.transactionHash}`);
+          
+          // Update Supabase with transaction hash
+          try {
+            console.log(`📊 Updating database with TX: ${receipt.transactionHash}`);
+            const updateResponse = await fetch(`${API_BASE}/api/products/${pid}/blockchain`, {
+              method: 'PATCH',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                txHash: receipt.transactionHash,
+                blockNumber: receipt.blockNumber
+              })
+            });
+            
+            if (!updateResponse.ok) {
+              const errorText = await updateResponse.text();
+              console.error('Failed to update blockchain data:', errorText);
+            } else {
+              console.log('✅ Database updated with blockchain data');
+            }
+          } catch (updateError) {
+            console.error('Error updating database:', updateError);
           }
-
+          
           generatedProducts.push({
-            ...data,
+            id: `product-${i}`,
             pid: pid,
-            qr_code: qrCode
+            batchId: `BATCH-${Date.now()}`,
+            product_name: formData.productName,
+            manufacturing_date: formData.manufacturingDate,
+            model_number: formData.modelNumber,
+            txHash: receipt.transactionHash,
+            blockNumber: receipt.blockNumber,
+            qr_code: null, // Will use React QR component
+            created_at: new Date().toISOString()
           });
         }
         
         setProducts(generatedProducts);
         setQrGenerated(true);
+        
       } catch (err: any) {
+        console.error('Registration error:', err);
         setError(err.message || 'Failed to generate products');
       } finally {
         setIsLoading(false);
@@ -110,11 +162,7 @@ export function ProductRegistration({ onBack }: ProductRegistrationProps) {
   return (
     <div className="min-h-screen bg-gray-900 text-white p-4">
       <div className="max-w-2xl mx-auto">
-        <motion.div
-          initial={{ opacity: 0, y: 20 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="bg-gray-800 rounded-xl border border-gray-700 overflow-hidden"
-        >
+        <div className="bg-gray-800 rounded-xl border border-gray-700 overflow-hidden">
           {/* Header */}
           <div className="p-6 border-b border-gray-700">
             <div className="flex items-center space-x-4">
@@ -122,7 +170,9 @@ export function ProductRegistration({ onBack }: ProductRegistrationProps) {
                 onClick={onBack}
                 className="text-gray-400 hover:text-white transition-colors"
               >
-                <ArrowLeft size={24} />
+                <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
+                </svg>
               </button>
               <div>
                 <h1 className="text-2xl font-bold">Product Registration</h1>
@@ -134,10 +184,44 @@ export function ProductRegistration({ onBack }: ProductRegistrationProps) {
           {!qrGenerated ? (
             /* Registration Form */
             <div className="p-6">
+              {/* Wallet Connection */}
+              {!wallet ? (
+                <div className="mb-6 p-4 bg-blue-900/30 border border-blue-500/30 rounded-lg">
+                  <h3 className="text-lg font-semibold text-blue-400 mb-2">Connect Wallet</h3>
+                  <p className="text-gray-400 text-sm mb-4">Connect your MetaMask wallet to register products on blockchain</p>
+                  <button
+                    onClick={connectWallet}
+                    disabled={isConnecting}
+                    className="bg-blue-600 hover:bg-blue-700 disabled:bg-gray-600 text-white font-medium py-2 px-4 rounded-lg transition-colors flex items-center"
+                  >
+                    {isConnecting ? (
+                      <>
+                        <svg className="w-4 h-4 animate-spin mr-2" fill="none" viewBox="0 0 24 24">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                        Connecting...
+                      </>
+                    ) : (
+                      <>
+                        🦊 Connect MetaMask
+                      </>
+                    )}
+                  </button>
+                </div>
+              ) : (
+                <div className="mb-6 p-4 bg-green-900/30 border border-green-500/30 rounded-lg">
+                  <h3 className="text-lg font-semibold text-green-400 mb-2">✅ Wallet Connected</h3>
+                  <p className="text-gray-300 text-sm font-mono break-all">{wallet}</p>
+                </div>
+              )}
+              
               <div className="space-y-6">
                 <div>
                   <label className="block text-sm font-medium text-gray-400 mb-2">
-                    <Package size={16} className="inline mr-2" />
+                    <svg className="w-4 h-4 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
+                    </svg>
                     Product Name
                   </label>
                   <input
@@ -152,7 +236,9 @@ export function ProductRegistration({ onBack }: ProductRegistrationProps) {
 
                 <div>
                   <label className="block text-sm font-medium text-gray-400 mb-2">
-                    <Calendar size={16} className="inline mr-2" />
+                    <svg className="w-4 h-4 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                    </svg>
                     Manufacturing Date
                   </label>
                   <input
@@ -166,7 +252,9 @@ export function ProductRegistration({ onBack }: ProductRegistrationProps) {
 
                 <div>
                   <label className="block text-sm font-medium text-gray-400 mb-2">
-                    <Hash size={16} className="inline mr-2" />
+                    <svg className="w-4 h-4 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 20l4-16m2 16l4-16M6 9h14M4 15h14" />
+                    </svg>
                     Product Model Number
                   </label>
                   <input
@@ -181,7 +269,9 @@ export function ProductRegistration({ onBack }: ProductRegistrationProps) {
 
                 <div>
                   <label className="block text-sm font-medium text-gray-400 mb-2">
-                    <Package size={16} className="inline mr-2" />
+                    <svg className="w-4 h-4 inline mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
+                    </svg>
                     Quantity
                   </label>
                   <input
@@ -208,12 +298,15 @@ export function ProductRegistration({ onBack }: ProductRegistrationProps) {
 
                 <button
                   onClick={generateQR}
-                  disabled={!formData.productName || !formData.manufacturingDate || !formData.modelNumber || isLoading}
+                  disabled={!wallet || !formData.productName || !formData.manufacturingDate || !formData.modelNumber || isLoading}
                   className="w-full bg-gradient-to-r from-blue-600 to-cyan-500 text-white font-medium py-3 rounded-lg hover:shadow-lg hover:shadow-blue-500/20 transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center"
                 >
                   {isLoading ? (
                     <>
-                      <Loader size={20} className="animate-spin mr-2" />
+                      <svg className="w-5 h-5 animate-spin mr-2" fill="none" viewBox="0 0 24 24">
+                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                      </svg>
                       Generating PIDs & QR Codes...
                     </>
                   ) : (
@@ -233,22 +326,52 @@ export function ProductRegistration({ onBack }: ProductRegistrationProps) {
 
               <div className="max-h-96 overflow-y-auto space-y-4">
                 {products.map((product, index) => (
-                  <div key={product.id} className="bg-gray-700 rounded-lg p-4">
-                    <div className="flex items-start space-x-4">
-                      <div className="flex-shrink-0">
-                        <img 
-                          src={product.qr_code} 
-                          alt={`QR Code ${index + 1}`}
-                          className="w-24 h-24 rounded border-2 border-gray-600"
-                        />
+                  <div key={product.id} className="bg-gray-700 rounded-lg p-6">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-6 items-center">
+                      {/* QR Code */}
+                      <div className="flex justify-center">
+                        <div className="w-32 h-32">
+                          <QRCodeGenerator pid={product.pid} />
+                        </div>
                       </div>
-                      <div className="flex-1 min-w-0">
-                        <h4 className="font-semibold text-white mb-2">Unit #{index + 1}</h4>
-                        <div className="text-sm text-gray-300 space-y-1">
-                          <p><strong>PID:</strong> <span className="font-mono text-xs">{product.pid}</span></p>
-                          <p><strong>Name:</strong> {product.product_name}</p>
-                          <p><strong>Model:</strong> {product.model_number}</p>
-                          <p><strong>Date:</strong> {product.manufacturing_date}</p>
+                      
+                      {/* Product Info */}
+                      <div className="md:col-span-2">
+                        <h4 className="font-semibold text-white mb-3 text-lg">Unit #{index + 1}</h4>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+                          <div>
+                            <span className="text-gray-400">Product ID:</span>
+                            <p className="font-mono text-blue-400 break-all">{product.pid}</p>
+                          </div>
+                          <div>
+                            <span className="text-gray-400">Product Name:</span>
+                            <p className="text-white">{product.product_name}</p>
+                          </div>
+                          <div>
+                            <span className="text-gray-400">Model:</span>
+                            <p className="text-white">{product.model_number}</p>
+                          </div>
+                          <div>
+                            <span className="text-gray-400">Date:</span>
+                            <p className="text-white">{product.manufacturing_date}</p>
+                          </div>
+                        </div>
+                        {product.txHash && (
+                          <div className="mt-3">
+                            <span className="text-gray-400 text-xs">Blockchain TX:</span>
+                            <a 
+                              href={`https://sepolia.etherscan.io/tx/${product.txHash}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="block text-blue-400 hover:text-blue-300 underline font-mono text-xs break-all mt-1"
+                            >
+                              {product.txHash}
+                            </a>
+                          </div>
+                        )}
+                        <div className="flex items-center mt-3">
+                          <div className="w-2 h-2 bg-green-500 rounded-full mr-2"></div>
+                          <span className="text-xs text-green-400">Stored in Supabase & Blockchain</span>
                         </div>
                       </div>
                     </div>
@@ -269,7 +392,7 @@ export function ProductRegistration({ onBack }: ProductRegistrationProps) {
               </div>
             </div>
           )}
-        </motion.div>
+        </div>
       </div>
     </div>
   );
